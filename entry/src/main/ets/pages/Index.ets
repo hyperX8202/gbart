@@ -145,26 +145,44 @@ struct Index {
       if (result.photoUris.length === 0) {
         return;
       }
-      const file = fs.openSync(result.photoUris[0], fs.OpenMode.READ_ONLY);
+      const file: fs.File = await fs.open(result.photoUris[0], fs.OpenMode.READ_ONLY);
+      let data: ArrayBuffer;
       try {
-        const source = image.createImageSource(file.fd);
-        const info = await source.getImageInfo();
-        const scale = Math.min(1, CUSTOM_IMAGE_MAX_PX / Math.max(info.size.width, info.size.height));
-        const pixels = await source.createPixelMap({
-          desiredSize: { width: Math.round(info.size.width * scale), height: Math.round(info.size.height * scale) }
-        });
-        const data = await image.createImagePacker().packToData(pixels, { format: 'image/jpeg', quality: 88 });
-        const out = fs.openSync(customImagePath(getContext(this)),
-          fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-        try {
-          fs.writeSync(out.fd, data);
-        } finally {
-          fs.closeSync(out);
-        }
-        pixels.release();
-        source.release();
+        data = await this.encodeCustomImage(file.fd);
       } finally {
-        fs.closeSync(file);
+        try {
+          await fs.close(file);
+        } catch (closeError) {
+          hilog.warn(0x4b42, 'Index', 'source close failed: %{public}s', JSON.stringify(closeError));
+        }
+      }
+      // The keyboard can read the shared image while the write is pending.
+      const path: string = customImagePath(getContext(this));
+      const temp: string = `${path}.${util.generateRandomUUID(true)}.tmp`;
+      const out: fs.File = await fs.open(temp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        let closed: boolean = false;
+        try {
+          const written: number = await fs.write(out.fd, data);
+          if (written !== data.byteLength) {
+            throw new Error('Incomplete custom image write');
+          }
+        } finally {
+          try {
+            await fs.close(out);
+            closed = true;
+          } catch (closeError) {
+            hilog.warn(0x4b42, 'Index', 'output close failed: %{public}s', JSON.stringify(closeError));
+          }
+        }
+        if (!closed) {
+          throw new Error('Failed to close custom image');
+        }
+        await fs.rename(temp, path);
+      } catch (e) {
+        hilog.error(0x4b42, 'Index', 'own picture save failed: %{public}s', JSON.stringify(e));
+        await fs.unlink(temp);
+        return;
       }
       this.edit((s: KeyboardSettings) => {
         s.customImageAt = Date.now();
@@ -172,6 +190,29 @@ struct Index {
       });
     } catch (e) {
       hilog.error(0x4b42, 'Index', 'own picture failed: %{public}s', JSON.stringify(e));
+    }
+  }
+
+  private async encodeCustomImage(fd: number): Promise<ArrayBuffer> {
+    const source: image.ImageSource = image.createImageSource(fd);
+    try {
+      const info: image.ImageInfo = await source.getImageInfo();
+      const scale: number = Math.min(1, CUSTOM_IMAGE_MAX_PX / Math.max(info.size.width, info.size.height));
+      const pixels: image.PixelMap = await source.createPixelMap({
+        desiredSize: { width: Math.round(info.size.width * scale), height: Math.round(info.size.height * scale) }
+      });
+      try {
+        const packer: image.ImagePacker = image.createImagePacker();
+        try {
+          return await packer.packToData(pixels, { format: 'image/jpeg', quality: 88 });
+        } finally {
+          await packer.release();
+        }
+      } finally {
+        await pixels.release();
+      }
+    } finally {
+      await source.release();
     }
   }
 
